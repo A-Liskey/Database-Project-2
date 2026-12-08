@@ -63,7 +63,8 @@ module.exports = function clientRouter(db, requireAuth, requireClient) {
     res.json({ data: await loaders.listProjects(db, { clientId: clientId(req), status }) });
   }));
 
-  // Project with rooms, photos, negotiation log, every quote version and its order.
+  // Project with rooms, photos, every quote version (client responses and counterproposals
+  // are fields on each version) and its order.
   router.get('/projects/:id', wrap(async (req, res) => {
     const project = await loaders.getProjectDetail(db, id(req.params.id, 'id'), { clientId: clientId(req) });
     res.json({ data: found(project, 'Project') });
@@ -147,7 +148,7 @@ module.exports = function clientRouter(db, requireAuth, requireClient) {
     res.json({ data: await loaders.listBills(db, { clientId: clientId(req), status }) });
   }));
 
-  // Bill with every version, its line items, the dispute/response log and payments.
+  // Bill with every version (and its line items and any dispute), plus payments.
   router.get('/bills/:id', wrap(async (req, res) => {
     const bill = await loaders.getBillDetail(db, id(req.params.id, 'id'), { clientId: clientId(req) });
     res.json({ data: found(bill, 'Bill') });

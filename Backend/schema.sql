@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS ProjectRequest (
   total_area DECIMAL(10,2) NOT NULL DEFAULT 0,
   status ENUM('submitted','quoted','negotiating','accepted','rejected','canceled')
     NOT NULL DEFAULT 'submitted',
-  rejection_reason TEXT,
+  status_note TEXT, -- reason given when the request is rejected or canceled
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (client_id) REFERENCES Client(user_id),
   CHECK (budget IS NULL OR budget >= 0),
@@ -97,14 +97,22 @@ CREATE TABLE IF NOT EXISTS Photo (
 );
 
 -- ---------------------------------------------------------------------------
--- Quotes. Every quote is a new immutable version (project_id, version_no);
--- only its status ever changes.
+-- Quotes. ProjectRequest is the header and every Quote is a new version
+-- (project_id, version_no), mirroring Bill / BillVersion. The negotiation
+-- thread is carried by the versions themselves:
+--   * Anna's quote or reply to a counterproposal = a new Quote version
+--     (author = created_by, time = quote_date, message = note).
+--   * The client's answer to a version is recorded on that version: status
+--     (accepted / rejected / countered), responded_at, response_note and, for a
+--     counterproposal, the counter_* fields. Set once, never rewritten.
+--   * Anna rejecting the whole request is recorded on ProjectRequest.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS Quote (
   quote_id INT PRIMARY KEY AUTO_INCREMENT,
   project_id INT NOT NULL,
   version_no INT NOT NULL,
   quote_date DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  created_by INT NOT NULL,
   material_cost DECIMAL(10,2) NOT NULL,
   labor_cost DECIMAL(10,2) NOT NULL,
   other_charges DECIMAL(10,2) NOT NULL DEFAULT 0,
@@ -114,11 +122,20 @@ CREATE TABLE IF NOT EXISTS Quote (
   note TEXT,
   status ENUM('pending','countered','accepted','rejected','canceled','superseded')
     NOT NULL DEFAULT 'pending',
-  accepted_at DATETIME,
+  responded_at DATETIME,
+  response_note TEXT,
+  counter_budget DECIMAL(10,2),
+  counter_start_date DATE,
+  counter_end_date DATE,
   UNIQUE (project_id, version_no),
   FOREIGN KEY (project_id) REFERENCES ProjectRequest(project_id),
+  FOREIGN KEY (created_by) REFERENCES Users(user_id),
   CHECK (total_price >= 0),
-  CHECK (proposed_end_date IS NULL OR proposed_end_date >= proposed_start_date)
+  CHECK (proposed_end_date IS NULL OR proposed_end_date >= proposed_start_date),
+  CHECK (counter_budget IS NULL OR counter_budget >= 0),
+  CHECK (counter_end_date IS NULL OR counter_start_date IS NULL
+         OR counter_end_date >= counter_start_date),
+  CHECK (status NOT IN ('accepted', 'rejected', 'countered') OR responded_at IS NOT NULL)
 );
 
 CREATE TABLE IF NOT EXISTS QuoteItem (
@@ -139,26 +156,6 @@ CREATE TABLE IF NOT EXISTS QuoteItem (
   FOREIGN KEY (room_id) REFERENCES Room(room_id),
   FOREIGN KEY (material_id) REFERENCES ProductCatalog(material_id),
   CHECK (waste_percent IS NULL OR (waste_percent >= 0 AND waste_percent <= 100))
-);
-
--- Append-only log of everything said during negotiation (request, quotes,
--- counterproposals, acceptance, rejection, cancellation).
-CREATE TABLE IF NOT EXISTS Negotiation (
-  negotiation_id INT PRIMARY KEY AUTO_INCREMENT,
-  project_id INT NOT NULL,
-  quote_id INT,
-  author_user_id INT NOT NULL,
-  author_role ENUM('client','admin') NOT NULL,
-  event_type ENUM('request','quote','counterproposal','accept','reject','cancel','note')
-    NOT NULL,
-  message TEXT,
-  proposed_budget DECIMAL(10,2),
-  preferred_start_date DATE,
-  preferred_end_date DATE,
-  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  FOREIGN KEY (project_id) REFERENCES ProjectRequest(project_id),
-  FOREIGN KEY (quote_id) REFERENCES Quote(quote_id),
-  FOREIGN KEY (author_user_id) REFERENCES Users(user_id)
 );
 
 -- ---------------------------------------------------------------------------
@@ -204,6 +201,13 @@ CREATE TABLE IF NOT EXISTS OrderItem (
 
 -- ---------------------------------------------------------------------------
 -- Billing. One Bill per order; every revision is a new BillVersion.
+-- The negotiation thread is carried by the versions themselves:
+--   * Anna's generation / revision / explanation of a charge = a BillVersion
+--     (author = created_by, time = created_at, message = note). An explanation
+--     that leaves the amount unchanged is simply a new version with the same total.
+--   * The client's dispute of a version is recorded on that version
+--     (dispute_note, disputed_at); it can be set once and is never rewritten.
+--   * Payment is recorded in Payment (and Bill.paid_at).
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS Bill (
   bill_id INT PRIMARY KEY AUTO_INCREMENT,
@@ -225,10 +229,13 @@ CREATE TABLE IF NOT EXISTS BillVersion (
   note TEXT,
   created_by INT NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  dispute_note TEXT,
+  disputed_at DATETIME,
   UNIQUE (bill_id, version_no),
   FOREIGN KEY (bill_id) REFERENCES Bill(bill_id),
   FOREIGN KEY (created_by) REFERENCES Users(user_id),
-  CHECK (total_amount >= 0)
+  CHECK (total_amount >= 0),
+  CHECK ((dispute_note IS NULL) = (disputed_at IS NULL))
 );
 
 CREATE TABLE IF NOT EXISTS BillItem (
@@ -243,26 +250,11 @@ CREATE TABLE IF NOT EXISTS BillItem (
   FOREIGN KEY (bill_version_id) REFERENCES BillVersion(bill_version_id)
 );
 
--- Append-only log of bill generation, revisions, disputes, responses and payment.
-CREATE TABLE IF NOT EXISTS BillEvent (
-  bill_event_id INT PRIMARY KEY AUTO_INCREMENT,
-  bill_id INT NOT NULL,
-  version_no INT NOT NULL,
-  author_user_id INT NOT NULL,
-  author_role ENUM('client','admin') NOT NULL,
-  event_type ENUM('generated','revised','dispute','response','payment') NOT NULL,
-  message TEXT,
-  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  FOREIGN KEY (bill_id) REFERENCES Bill(bill_id),
-  FOREIGN KEY (author_user_id) REFERENCES Users(user_id)
-);
-
 CREATE TABLE IF NOT EXISTS Payment (
   payment_id INT PRIMARY KEY AUTO_INCREMENT,
   bill_id INT NOT NULL,
   bill_version_id INT NOT NULL,
   amount DECIMAL(10,2) NOT NULL,
-  card_last4 CHAR(4) NOT NULL,
   paid_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (bill_id) REFERENCES Bill(bill_id),
   FOREIGN KEY (bill_version_id) REFERENCES BillVersion(bill_version_id),

@@ -53,7 +53,7 @@ SELECT CONCAT(u.fname, ' ', u.lname) AS client_name,
        pr.service_address,
        q.quote_id,
        q.version_no,
-       q.accepted_at AS accepted_date,
+       q.responded_at AS accepted_date,
        q.total_price AS quoted_amount,
        o.scheduled_start_date AS scheduled_installation_date
 FROM Quote q
@@ -61,8 +61,8 @@ JOIN ProjectRequest pr ON pr.project_id = q.project_id
 JOIN Users u ON u.user_id = pr.client_id
 LEFT JOIN InstallationOrder o ON o.quote_id = q.quote_id
 WHERE q.status = 'accepted'
-  AND YEAR(q.accepted_at) = ? AND MONTH(q.accepted_at) = ?
-ORDER BY q.accepted_at`,
+  AND YEAR(q.responded_at) = ? AND MONTH(q.responded_at) = ?
+ORDER BY q.responded_at`,
     sample: [2026, 3],
     // Accepts ?year=2026&month=3 (defaults to the current month).
     params(query) {

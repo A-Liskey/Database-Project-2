@@ -191,7 +191,9 @@ module.exports = function adminRouter(db, requireAuth, requireAdmin) {
     res.status(201).json({ message: `Bill revised (version ${version}).`, data: await loaders.getBillDetail(db, billId) });
   }));
 
-  // Explain a charge without changing it: { message }.
+  // Explain a charge without changing the amount: { message }. Appends a new bill
+  // version (same line items, your explanation as its note) and reopens the bill.
+  // Only valid while the bill is disputed.
   router.post('/bills/:id/respond', wrap(async (req, res) => {
     const billId = id(req.params.id, 'id');
     await workflow.respondToBill(db, adminId(req), billId, (req.body || {}).message);

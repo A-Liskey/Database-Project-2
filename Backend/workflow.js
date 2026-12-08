@@ -1,6 +1,7 @@
 // State-changing business operations. Each one runs in a single transaction,
-// locks the rows it depends on (SELECT ... FOR UPDATE) and appends to the
-// Negotiation / BillEvent history instead of overwriting earlier versions.
+// locks the rows it depends on (SELECT ... FOR UPDATE) and adds new Quote /
+// BillVersion rows instead of overwriting earlier versions. The client's answer
+// to a quote and a dispute of a bill version are recorded on that version.
 const {
   HttpError, round2, str, num, id, bool, date, today, oneOf, array, demoTimestamp
 } = require('./util');
@@ -83,12 +84,6 @@ async function submitProject(db, clientId, body) {
          r.removal_required, r.installation_preference]
       );
     }
-    await tx.run(
-      `INSERT INTO Negotiation (project_id, author_user_id, author_role, event_type, message,
-                                proposed_budget, preferred_start_date, preferred_end_date)
-       VALUES (?, ?, 'client', 'request', ?, ?, ?, ?)`,
-      [project.insertId, clientId, notes, budget, startDate, endDate]
-    );
     return project.insertId;
   });
 }
@@ -124,21 +119,23 @@ async function cancelProject(db, clientId, projectId, reason) {
     if (!OPEN_PROJECT.includes(project.status)) {
       throw new HttpError(409, `A ${project.status} project cannot be canceled.`);
     }
-    await tx.run("UPDATE ProjectRequest SET status = 'canceled' WHERE project_id = ?", [projectId]);
     await tx.run(
-      `UPDATE Quote SET status = 'canceled'
-       WHERE project_id = ? AND status IN ('pending', 'countered')`,
-      [projectId]
+      "UPDATE ProjectRequest SET status = 'canceled', status_note = ? WHERE project_id = ?",
+      [message, projectId]
     );
+    // The reason is also kept on the outstanding quote version (if there is one).
     await tx.run(
-      `INSERT INTO Negotiation (project_id, author_user_id, author_role, event_type, message)
-       VALUES (?, ?, 'client', 'cancel', ?)`,
-      [projectId, clientId, message]
+      `UPDATE Quote
+       SET status = 'canceled',
+           responded_at = COALESCE(responded_at, CURRENT_TIMESTAMP),
+           response_note = COALESCE(response_note, ?)
+       WHERE project_id = ? AND status IN ('pending', 'countered')`,
+      [message, projectId]
     );
   });
 }
 
-async function rejectProject(db, adminId, projectId, reason) {
+async function rejectProject(db, _adminId, projectId, reason) {
   const message = str(reason, 'reason', { required: true, max: 5000 });
   await db.transaction(async tx => {
     const [project] = await tx.run(
@@ -150,18 +147,14 @@ async function rejectProject(db, adminId, projectId, reason) {
       throw new HttpError(409, `A ${project.status} project cannot be rejected.`);
     }
     await tx.run(
-      "UPDATE ProjectRequest SET status = 'rejected', rejection_reason = ? WHERE project_id = ?",
+      "UPDATE ProjectRequest SET status = 'rejected', status_note = ? WHERE project_id = ?",
       [message, projectId]
     );
+    // Outstanding quotes are withdrawn; 'rejected' is reserved for the client's own answer.
     await tx.run(
-      `UPDATE Quote SET status = 'rejected'
+      `UPDATE Quote SET status = 'canceled'
        WHERE project_id = ? AND status IN ('pending', 'countered')`,
       [projectId]
-    );
-    await tx.run(
-      `INSERT INTO Negotiation (project_id, author_user_id, author_role, event_type, message)
-       VALUES (?, ?, 'admin', 'reject', ?)`,
-      [projectId, adminId, message]
     );
   });
 }
@@ -302,10 +295,11 @@ async function createQuote(db, adminId, projectId, body) {
       [projectId]
     );
     const quote = await tx.run(
-      `INSERT INTO Quote (project_id, version_no, quote_date, material_cost, labor_cost,
+      `INSERT INTO Quote (project_id, version_no, quote_date, created_by, material_cost, labor_cost,
                           other_charges, total_price, proposed_start_date, proposed_end_date, note)
-       VALUES (?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?, ?, ?, ?, ?, ?, ?)`,
-      [projectId, next, quoteDate, materialCost, laborCost, otherCharges, total, startDate, endDate, note]
+       VALUES (?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [projectId, next, quoteDate, adminId, materialCost, laborCost, otherCharges, total, startDate,
+       endDate, note]
     );
     for (const it of items) {
       await tx.run(
@@ -317,12 +311,6 @@ async function createQuote(db, adminId, projectId, body) {
       );
     }
     await tx.run("UPDATE ProjectRequest SET status = 'quoted' WHERE project_id = ?", [projectId]);
-    await tx.run(
-      `INSERT INTO Negotiation (project_id, quote_id, author_user_id, author_role, event_type,
-                                message, created_at)
-       VALUES (?, ?, ?, 'admin', 'quote', ?, COALESCE(?, CURRENT_TIMESTAMP))`,
-      [projectId, quote.insertId, adminId, note, quoteDate]
-    );
     return quote.insertId;
   });
 }
@@ -346,19 +334,19 @@ async function rejectQuote(db, clientId, quoteId, reason) {
     if (!['pending', 'countered'].includes(quote.status) || !OPEN_PROJECT.includes(quote.project_status)) {
       throw new HttpError(409, 'This quote can no longer be rejected.');
     }
-    await tx.run("UPDATE Quote SET status = 'rejected' WHERE quote_id = ?", [quoteId]);
     await tx.run(
-      "UPDATE ProjectRequest SET status = 'rejected', rejection_reason = ? WHERE project_id = ?",
-      [message, quote.project_id]
+      `UPDATE Quote SET status = 'rejected', responded_at = CURRENT_TIMESTAMP, response_note = ?
+       WHERE quote_id = ?`,
+      [message, quoteId]
     );
     await tx.run(
-      `INSERT INTO Negotiation (project_id, quote_id, author_user_id, author_role, event_type, message)
-       VALUES (?, ?, ?, 'client', 'reject', ?)`,
-      [quote.project_id, quoteId, clientId, message]
+      "UPDATE ProjectRequest SET status = 'rejected', status_note = ? WHERE project_id = ?",
+      [message, quote.project_id]
     );
   });
 }
 
+// The client's counterproposal is stored on the quote version it answers.
 async function counterQuote(db, clientId, quoteId, body) {
   const input = body || {};
   const message = str(input.message, 'message', { required: true, max: 5000 });
@@ -373,14 +361,14 @@ async function counterQuote(db, clientId, quoteId, body) {
     if (quote.status !== 'pending' || quote.project_status !== 'quoted') {
       throw new HttpError(409, 'This quote is no longer awaiting your response.');
     }
-    await tx.run("UPDATE Quote SET status = 'countered' WHERE quote_id = ?", [quoteId]);
-    await tx.run("UPDATE ProjectRequest SET status = 'negotiating' WHERE project_id = ?", [quote.project_id]);
     await tx.run(
-      `INSERT INTO Negotiation (project_id, quote_id, author_user_id, author_role, event_type, message,
-                                proposed_budget, preferred_start_date, preferred_end_date)
-       VALUES (?, ?, ?, 'client', 'counterproposal', ?, ?, ?, ?)`,
-      [quote.project_id, quoteId, clientId, message, budget, startDate, endDate]
+      `UPDATE Quote
+       SET status = 'countered', responded_at = CURRENT_TIMESTAMP, response_note = ?,
+           counter_budget = ?, counter_start_date = ?, counter_end_date = ?
+       WHERE quote_id = ?`,
+      [message, budget, startDate, endDate, quoteId]
     );
+    await tx.run("UPDATE ProjectRequest SET status = 'negotiating' WHERE project_id = ?", [quote.project_id]);
   });
 }
 
@@ -395,16 +383,12 @@ async function acceptQuote(db, clientId, quoteId, body) {
       throw new HttpError(409, 'Only the latest pending quote can be accepted.');
     }
     await tx.run(
-      "UPDATE Quote SET status = 'accepted', accepted_at = COALESCE(?, CURRENT_TIMESTAMP) WHERE quote_id = ?",
-      [acceptedAt, quoteId]
+      `UPDATE Quote SET status = 'accepted', responded_at = COALESCE(?, CURRENT_TIMESTAMP),
+                        response_note = ?
+       WHERE quote_id = ?`,
+      [acceptedAt, message, quoteId]
     );
     await tx.run("UPDATE ProjectRequest SET status = 'accepted' WHERE project_id = ?", [quote.project_id]);
-    await tx.run(
-      `INSERT INTO Negotiation (project_id, quote_id, author_user_id, author_role, event_type, message,
-                                created_at)
-       VALUES (?, ?, ?, 'client', 'accept', ?, COALESCE(?, CURRENT_TIMESTAMP))`,
-      [quote.project_id, quoteId, clientId, message, acceptedAt]
-    );
 
     const order = await tx.run(
       `INSERT INTO InstallationOrder (quote_id, project_id, client_id, service_address, agreed_price,
@@ -597,12 +581,6 @@ async function generateBill(db, adminId, orderId, body) {
       [orderId, order.client_id, billDate]
     );
     await insertBillVersion(tx, bill.insertId, 1, adminId, items, total, note, billDate);
-    await tx.run(
-      `INSERT INTO BillEvent (bill_id, version_no, author_user_id, author_role, event_type, message,
-                              created_at)
-       VALUES (?, 1, ?, 'admin', 'generated', ?, COALESCE(?, CURRENT_TIMESTAMP))`,
-      [bill.insertId, adminId, note, billDate]
-    );
     return bill.insertId;
   });
 }
@@ -629,40 +607,50 @@ async function reviseBill(db, adminId, billId, body) {
     const versionNo = bill.current_version + 1;
     await insertBillVersion(tx, billId, versionNo, adminId, items, total, note, null);
     await tx.run("UPDATE Bill SET current_version = ?, status = 'open' WHERE bill_id = ?", [versionNo, billId]);
-    await tx.run(
-      `INSERT INTO BillEvent (bill_id, version_no, author_user_id, author_role, event_type, message)
-       VALUES (?, ?, ?, 'admin', 'revised', ?)`,
-      [billId, versionNo, adminId, note]
-    );
     return versionNo;
   });
 }
 
-// Anna explains a charge without changing the amount; the dispute stays open.
+// Anna explains a charge without changing the amount. This is a new bill version that
+// copies the current line items and carries her explanation in its note.
 async function respondToBill(db, adminId, billId, message) {
   const text = str(message, 'message', { required: true, max: 5000 });
-  await db.transaction(async tx => {
+  return db.transaction(async tx => {
     const bill = await lockBill(tx, billId);
-    if (bill.status === 'paid') throw new HttpError(409, 'This bill has already been paid.');
-    await tx.run(
-      `INSERT INTO BillEvent (bill_id, version_no, author_user_id, author_role, event_type, message)
-       VALUES (?, ?, ?, 'admin', 'response', ?)`,
-      [billId, bill.current_version, adminId, text]
+    if (bill.status !== 'disputed') {
+      throw new HttpError(409, 'Only a disputed bill can be responded to; revise the bill instead.');
+    }
+    const [current] = await tx.run(
+      'SELECT bill_version_id, total_amount FROM BillVersion WHERE bill_id = ? AND version_no = ?',
+      [billId, bill.current_version]
     );
+    const items = await tx.run(
+      `SELECT item_type, description, quantity, unit_price, amount FROM BillItem
+       WHERE bill_version_id = ? ORDER BY bill_item_id`,
+      [current.bill_version_id]
+    );
+    const versionNo = bill.current_version + 1;
+    await insertBillVersion(tx, billId, versionNo, adminId, items, current.total_amount, text, null);
+    await tx.run("UPDATE Bill SET current_version = ?, status = 'open' WHERE bill_id = ?", [versionNo, billId]);
+    return versionNo;
   });
 }
 
+// The client's dispute is stored on the bill version being disputed (once per version).
 async function disputeBill(db, clientId, billId, note) {
   const text = str(note, 'note', { required: true, max: 5000 });
   await db.transaction(async tx => {
     const bill = await lockBill(tx, billId, clientId);
     if (bill.status === 'paid') throw new HttpError(409, 'A paid bill cannot be disputed.');
-    await tx.run("UPDATE Bill SET status = 'disputed' WHERE bill_id = ?", [billId]);
-    await tx.run(
-      `INSERT INTO BillEvent (bill_id, version_no, author_user_id, author_role, event_type, message)
-       VALUES (?, ?, ?, 'client', 'dispute', ?)`,
-      [billId, bill.current_version, clientId, text]
+    const result = await tx.run(
+      `UPDATE BillVersion SET dispute_note = ?, disputed_at = CURRENT_TIMESTAMP
+       WHERE bill_id = ? AND version_no = ? AND dispute_note IS NULL`,
+      [text, billId, bill.current_version]
     );
+    if (result.affectedRows === 0) {
+      throw new HttpError(409, 'You have already disputed this version of the bill.');
+    }
+    await tx.run("UPDATE Bill SET status = 'disputed' WHERE bill_id = ?", [billId]);
   });
 }
 
@@ -684,22 +672,15 @@ async function payBill(db, clientId, billId, body) {
       [billId, bill.current_version]
     );
     const payment = await tx.run(
-      `INSERT INTO Payment (bill_id, bill_version_id, amount, card_last4, paid_at)
-       VALUES (?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))`,
-      [billId, version.bill_version_id, version.total_amount, client.credit_card.slice(-4), paidAt]
+      `INSERT INTO Payment (bill_id, bill_version_id, amount, paid_at)
+       VALUES (?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))`,
+      [billId, version.bill_version_id, version.total_amount, paidAt]
     );
     await tx.run(
       `UPDATE Bill SET status = 'paid',
          paid_at = (SELECT paid_at FROM Payment WHERE payment_id = ?)
        WHERE bill_id = ?`,
       [payment.insertId, billId]
-    );
-    await tx.run(
-      `INSERT INTO BillEvent (bill_id, version_no, author_user_id, author_role, event_type, message,
-                              created_at)
-       VALUES (?, ?, ?, 'client', 'payment', ?, COALESCE(?, CURRENT_TIMESTAMP))`,
-      [billId, bill.current_version, clientId,
-       `Paid ${version.total_amount.toFixed(2)} with card ending ${client.credit_card.slice(-4)}.`, paidAt]
     );
     return payment.insertId;
   });

@@ -15,8 +15,11 @@ function groupBy(rows, key) {
 
 async function loadQuotes(db, where, params) {
   const quotes = await db.run(
-    `SELECT q.*, p.client_id, p.service_address, p.status AS project_status
-     FROM Quote q JOIN ProjectRequest p ON p.project_id = q.project_id
+    `SELECT q.*, p.client_id, p.service_address, p.status AS project_status,
+            a.fname AS author_fname, a.lname AS author_lname
+     FROM Quote q
+     JOIN ProjectRequest p ON p.project_id = q.project_id
+     JOIN Users a ON a.user_id = q.created_by
      WHERE ${where} ORDER BY q.project_id, q.version_no`,
     params
   );
@@ -79,7 +82,7 @@ async function getProjectDetail(db, projectId, { clientId } = {}) {
   if (!rows.length) return null;
   const project = rows[0];
 
-  const [rooms, photos, negotiation, quotes, orders] = await Promise.all([
+  const [rooms, photos, quotes, orders] = await Promise.all([
     db.run(
       `SELECT r.*, pc.name AS product_name, pc.type AS product_type,
               pc.unit_price AS product_unit_price, pc.pricing_unit AS product_pricing_unit
@@ -89,12 +92,6 @@ async function getProjectDetail(db, projectId, { clientId } = {}) {
     ),
     db.run(
       'SELECT photo_id, name, mime_type, uploaded_at FROM Photo WHERE project_id = ? ORDER BY photo_id',
-      [projectId]
-    ),
-    db.run(
-      `SELECT n.*, u.fname, u.lname FROM Negotiation n
-       JOIN Users u ON u.user_id = n.author_user_id
-       WHERE n.project_id = ? ORDER BY n.negotiation_id`,
       [projectId]
     ),
     loadQuotes(db, 'q.project_id = ?', [projectId]),
@@ -108,8 +105,7 @@ async function getProjectDetail(db, projectId, { clientId } = {}) {
     ...project,
     rooms,
     photos: photos.map(p => ({ ...p, url: `/photos/${p.photo_id}` })),
-    negotiation,
-    quotes,
+    quotes, // every version; client responses and counterproposals are on each version
     order: orders[0] || null
   };
 }
@@ -175,21 +171,15 @@ async function listBills(db, { clientId, status, orderId, billId } = {}) {
   );
 }
 
-// Attach every version (with items), event and payment to each bill header.
+// Attach every version (with items, and any dispute stored on it) and payment to each bill.
 async function loadBillsDetail(db, bills) {
   if (!bills.length) return [];
   const ids = bills.map(b => b.bill_id);
-  const [versions, events, payments] = await Promise.all([
+  const [versions, payments] = await Promise.all([
     db.run(
       `SELECT bv.*, u.fname AS author_fname, u.lname AS author_lname
        FROM BillVersion bv JOIN Users u ON u.user_id = bv.created_by
        WHERE bv.bill_id IN (${placeholders(ids)}) ORDER BY bv.bill_id, bv.version_no`,
-      ids
-    ),
-    db.run(
-      `SELECT e.*, u.fname, u.lname FROM BillEvent e
-       JOIN Users u ON u.user_id = e.author_user_id
-       WHERE e.bill_id IN (${placeholders(ids)}) ORDER BY e.bill_event_id`,
       ids
     ),
     db.run(
@@ -210,12 +200,10 @@ async function loadBillsDetail(db, bills) {
     versions.map(v => ({ ...v, items: itemsByVersion.get(v.bill_version_id) || [] })),
     'bill_id'
   );
-  const eventsByBill = groupBy(events, 'bill_id');
   const paymentsByBill = groupBy(payments, 'bill_id');
   return bills.map(b => ({
     ...b,
     versions: versionsByBill.get(b.bill_id) || [],
-    events: eventsByBill.get(b.bill_id) || [],
     payments: paymentsByBill.get(b.bill_id) || []
   }));
 }
