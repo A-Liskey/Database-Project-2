@@ -20,7 +20,7 @@ The frontend calls `http://localhost:5050` by default. It does not connect direc
 ## API and schema expectations
 This frontend follows the uploaded API guide:
 - Public: `POST /register`, `POST /signin`, `GET /me`, `GET /products`
-- Client: `/client/projects`, `/client/history/quotes`, `/client/orders`, `/client/bills`
+- Client: `/client/profile`, `/client/projects`, `/client/history/quotes`, `/client/orders`, `/client/bills`
 - Admin: `/admin/products`, `/admin/projects`, `/admin/orders`, `/admin/bills`, `/admin/reports`
 - Photos: `GET /photos/:id` and project photo upload.
 
@@ -36,7 +36,7 @@ The frontend uses the documented endpoint paths and actions, including:
 - `POST /admin/bills/:id/revise` and `/respond`
 - `GET /admin/reports/:path`
 
-Some action paths and payload names are based on the route patterns documented in the requirements guide. If your actual backend uses a different route or payload property, update the endpoint in `app.js` to match the implementation. The backend's `Backend/` source was not included with this frontend request, so I could not verify each route against running server code.
+Frontend paths, methods, request fields, and response envelopes are aligned with the Express routes in `Backend/`.
 
 ## If your API is on a different port
 Edit the first line of `app.js`:
