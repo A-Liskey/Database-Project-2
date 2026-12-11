@@ -28,6 +28,7 @@ module.exports = function adminRouter(db, requireAuth, requireAdmin) {
 
   // Includes deactivated products when ?include_inactive=true.
   router.get('/products', wrap(async (req, res) => {
+    console.log("Admin products query:", req.query);
     res.json({
       data: await db.listProducts({
         includeInactive: bool(req.query.include_inactive, 'include_inactive'),
@@ -37,9 +38,10 @@ module.exports = function adminRouter(db, requireAuth, requireAdmin) {
     });
   }));
 
-  router.post('/products/add', wrap(async (req, res) => {
+  const createProduct = wrap(async (req, res) => {
     res.status(201).json({ message: 'Product created.', data: await db.createProduct(req.body) });
-  }));
+  });
+  router.post(['/products/add', '/products'], createProduct);
 
   // { material_id, ...fields to change }. Send is_active: true to restore a product.
   router.post('/products/update', wrap(async (req, res) => {
