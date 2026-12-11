@@ -20,7 +20,7 @@ The frontend calls `http://localhost:5050` by default. It does not connect direc
 ## API and schema expectations
 This frontend follows the uploaded API guide:
 - Public: `POST /register`, `POST /signin`, `GET /me`, `GET /products`
-- Client: `/client/projects`, `/client/quotes`, `/client/orders`, `/client/bills`
+- Client: `/client/projects`, `/client/history/quotes`, `/client/orders`, `/client/bills`
 - Admin: `/admin/products`, `/admin/projects`, `/admin/orders`, `/admin/bills`, `/admin/reports`
 - Photos: `GET /photos/:id` and project photo upload.
 
@@ -28,6 +28,7 @@ The frontend uses the documented endpoint paths and actions, including:
 - `POST /client/projects`
 - `POST /client/projects/:id/photos` (multipart field `photos`)
 - `GET /client/projects/:id` and `/admin/projects/:id`
+- `GET /client/history/quotes`
 - `POST /client/quotes/:id/accept`, `/reject`, `/counter`
 - `POST /admin/projects/:id/quotes`, `/reject`
 - `POST /admin/orders/:id/start`, `/complete`, and `/admin/orders/:id/bill`
@@ -55,6 +56,8 @@ Your Express API must allow requests from the Apache frontend origin, e.g. `http
 - Anna's admin account is seeded by the backend; clients self-register.
 - Rooms are submitted with a new project and are not edited after submission.
 - Each room has one active catalog product.
+- Admins can review project details and photos, reject requests with a reason, or approve them by sending a quote. A client must accept the quote before an installation order is created.
+- Quotes start with room material estimates and allow the admin to add labor and other charges; totals are computed by the server.
 - Quote totals are server-computed from quote line items.
 - Quote negotiation uses quote versions; client responses are limited to the latest pending version.
 - Accepting a quote creates the installation order.
